@@ -15,9 +15,11 @@ v4.1 变更 (日志分级):
 - 需要排查问题时, 把本文件顶部 _VERBOSE 改为 True 即可, 无需改任何节点代码。
 """
 import gc
+import json
 import os
 import re
 import shutil
+import struct
 import tempfile
 import numpy as np
 import torch
@@ -171,14 +173,142 @@ _yolo_model = None
 _yolo_path = None
 _YOLO_BATCH_DEFAULT = 16  # 检测批大小: 单批显存与视频总长无关 (list 输入会被 ultralytics 当成一个大批次)
 
+# Element Tile Edit 转换脚本 (tools/convert_yolo_to_safetensors.py) 生成的 YOLO safetensors 格式标识
+_YOLO_ST_FORMAT = "ets_yolo_safetensors_v1"
+
+
+def _st_header(path):
+    """仅读取 safetensors 头部：返回 (keys, metadata)；失败返回 (None, {})。"""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(8)
+            if len(raw) < 8:
+                return None, {}
+            n = struct.unpack("<Q", raw)[0]
+            if n <= 0 or n > 256 * 1024 * 1024:
+                return None, {}
+            hdr = json.loads(f.read(n))
+    except Exception:
+        return None, {}
+    if not isinstance(hdr, dict):
+        return None, {}
+    meta = hdr.get("__metadata__")
+    if not isinstance(meta, dict):
+        meta = {}
+    return set(hdr.keys()) - {"__metadata__"}, meta
+
+
+def is_supported_yolo_safetensors(path):
+    """True: 带 ets_yolo_safetensors_v1 元数据的 YOLO safetensors（可无 pickle 加载）。"""
+    if not str(path).lower().endswith(".safetensors"):
+        return False
+    _keys, meta = _st_header(path)
+    return bool(meta) and meta.get("format") == _YOLO_ST_FORMAT
+
+
+def _load_yolo_safetensors(path):
+    """无 pickle 加载 YOLO safetensors：按元数据里的网络 YAML 用当前 ultralytics 重建网络，再灌入张量权重。
+
+    同时补回旧版 checkpoint 与新版 ultralytics 的结构差异（旧 YOLOv8 SPPF.cv1 的 SiLU、pose 的 kpt_shape），
+    并按原 dtype（fp16/fp32）载入，检测结果与对应 .pt 一致。
+    """
+    import yaml
+    from safetensors.torch import load_file
+    from ultralytics import YOLO
+
+    _keys, meta = _st_header(path)
+    if not meta or meta.get("format") != _YOLO_ST_FORMAT:
+        raise RuntimeError(
+            f"[H3-FaceFix] not an Element Tile Edit YOLO safetensors file (missing '{_YOLO_ST_FORMAT}' metadata): "
+            f"{os.path.basename(path)} — convert it with tools/convert_yolo_to_safetensors.py")
+    try:
+        cfg = json.loads(meta.get("yaml") or "{}")
+    except Exception as e:
+        raise RuntimeError(f"[H3-FaceFix] bad YOLO safetensors metadata (yaml): {e}")
+    if not isinstance(cfg, dict) or not cfg:
+        raise RuntimeError("[H3-FaceFix] YOLO safetensors metadata has no architecture yaml")
+    cfg.pop("yaml_file", None)
+    scale = str(cfg.get("scale") or meta.get("scale") or "n") or "n"
+    # ultralytics 从 YAML 文件名里的 scale 字符（如 yolov8n 的 n）决定网络宽度/深度，临时文件名必须带上它
+    tmp_dir = tempfile.mkdtemp(prefix="h3_yolo_")
+    try:
+        yp = os.path.join(tmp_dir, f"yolov8{scale}.yaml")
+        with open(yp, "w", encoding="utf-8") as f:
+            yaml.safe_dump(cfg, f, allow_unicode=True)
+        yolo = YOLO(yp)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    model = yolo.model
+    sd = load_file(path)
+    try:
+        model.load_state_dict(sd, strict=True)
+    except Exception as e:
+        raise RuntimeError(f"[H3-FaceFix] YOLO safetensors weights do not match architecture: {e}")
+
+    dt = str(meta.get("dtype") or "").lower().replace("torch.", "")
+    try:
+        if dt == "float16":
+            model.half()
+        elif dt == "bfloat16":
+            model.bfloat16()
+    except Exception:
+        pass
+
+    # 旧版 YOLOv8 的 SPPF.cv1 带 SiLU；新版 ultralytics 新建网络时是 Identity，不补回检测框会偏移
+    if str(meta.get("sppf_act") or "").lower() == "silu":
+        for mod in model.modules():
+            if mod.__class__.__name__ == "SPPF" and hasattr(mod, "cv1"):
+                mod.cv1.act = torch.nn.SiLU(inplace=True)
+
+    if meta.get("kpt_shape"):
+        try:
+            model.kpt_shape = [int(v) for v in json.loads(meta["kpt_shape"])]
+        except Exception:
+            pass
+
+    names = {}
+    try:
+        raw_names = json.loads(meta.get("names") or "{}")
+        if isinstance(raw_names, dict):
+            names = {int(k): str(v) for k, v in raw_names.items()}
+    except Exception:
+        names = {}
+    if names:
+        model.names = names
+    task = str(meta.get("task") or getattr(model, "task", "detect") or "detect")
+    model.task = task
+    try:
+        model.eval()
+    except Exception:
+        pass
+    try:
+        yolo.task = task
+        if names:
+            yolo.names = names
+        ov = json.loads(meta.get("overrides") or "{}")
+        if isinstance(ov, dict) and ov:
+            yolo.overrides.update(ov)
+    except Exception:
+        pass
+    return yolo
+
+
+def load_yolo_model(model_path):
+    """加载 YOLO 模型：.safetensors 走无 pickle 重建加载；.pt/.pth 等仍走 ultralytics.YOLO(path)。"""
+    if str(model_path).lower().endswith(".safetensors"):
+        return _load_yolo_safetensors(model_path)
+    from ultralytics import YOLO
+    return YOLO(model_path)
+
+
 def detect_faces_yolo(frames_u8, conf=0.3, model_path="", batch_size=_YOLO_BATCH_DEFAULT):
     global _yolo_model, _yolo_path
-    from ultralytics import YOLO
     if not model_path:
-        raise ValueError("face_model is empty: a YOLO face-weights path is required (e.g. face_yolov9c.pt)"
-                         "\nface_model 为空: 需要 YOLO 人脸权重路径 (如 face_yolov9c.pt)")
+        raise ValueError("face_model is empty: a YOLO face-weights path is required (e.g. face_yolov9c.pt / face_yolov9c.safetensors)"
+                         "\nface_model 为空: 需要 YOLO 人脸权重路径 (如 face_yolov9c.pt / face_yolov9c.safetensors)")
     if _yolo_model is None or _yolo_path != model_path:
-        _yolo_model = YOLO(model_path)
+        _yolo_model = load_yolo_model(model_path)
         _yolo_path = model_path
     bs = max(1, int(batch_size))
     out = []

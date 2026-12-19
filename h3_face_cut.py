@@ -50,7 +50,7 @@ except ImportError:
     import h3_facefix as h3ff
 
 MODEL_DIR = os.path.join(folder_paths.models_dir, "elementEasy")
-_MODEL_EXTS = {".pt", ".pth", ".onnx", ".engine", ".torchscript"}
+_MODEL_EXTS = {".pt", ".pth", ".onnx", ".engine", ".torchscript", ".safetensors"}
 
 # ---- 窗口下限 (px) ----
 # 裁剪窗口 S 的最小值 (自动 16 对齐)。远景小脸时 S 会被钳在此地板上 —
@@ -113,9 +113,15 @@ def _list_models():
     if os.path.isdir(MODEL_DIR):
         for root, _dirs, files in os.walk(MODEL_DIR):
             for fn in files:
-                if os.path.splitext(fn)[1].lower() in _MODEL_EXTS:
-                    rel = os.path.relpath(os.path.join(root, fn), MODEL_DIR)
-                    out.append(rel.replace("\\", "/"))
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in _MODEL_EXTS:
+                    continue
+                full = os.path.join(root, fn)
+                # .safetensors 只列出本扩展可无 pickle 加载的 YOLO 转换格式（含 ets_yolo_safetensors_v1 元数据）
+                if ext == ".safetensors" and not h3ff.is_supported_yolo_safetensors(full):
+                    continue
+                rel = os.path.relpath(full, MODEL_DIR)
+                out.append(rel.replace("\\", "/"))
     return sorted(out)
 
 
@@ -1006,7 +1012,7 @@ class H3FaceCut(io.ComfyNode):
                          "latent 为可选输入: images 模式完全不处理。输出 shot_info 供 parameter 节点分配提示词。\n"
                          "追踪模式由 sec_model 下拉框决定 (None = 单脸)。"),
             inputs=[
-                io.Combo.Input("face_model", options=choices, tooltip="YOLO face model (ComfyUI/models/elementEasy)\n人脸检测模型"),
+                io.Combo.Input("face_model", options=choices, tooltip="YOLO face model (ComfyUI/models/elementEasy; .pt / .safetensors)\n人脸检测模型"),
                 io.Latent.Input("latent", optional=True, tooltip="Optional. Required in latent mode (no images connected). In images mode: "
                                  "NOT unpacked / NOT validated / NOT hashed / NOT decoded — completely "
                                  "untouched (audio ledger is provided via Face_Resample audio port)\n"
